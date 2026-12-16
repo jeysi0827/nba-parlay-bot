@@ -17,11 +17,12 @@ PROP_MARKETS = "player_points,player_rebounds,player_assists"
 SEASON = "2026-27"
 
 LAST_N_GAMES = 10
-MAX_GAMES_TO_SCAN = 3     # 3 games/day = 9 credits/day (~270/month, pasok sa 500 free limit)
-MIN_EDGE = 0.05           # Minimum +5% value edge
-MAX_LEGS = 3              # 2 to 3 legs optimal parlay
-MIN_AVG_MINUTES = 26.0    # Minimum avg minutes sa last 10 games
-MIN_LAST3_MINUTES = 24.0  # Minimum avg minutes sa last 3 games (anti-restriction)
+MAX_GAMES_TO_SCAN = 3     # 3 games/day = 9 credits/day (~270/month)
+MIN_HIT_RATE = 0.70       # 70% pataas na winning chance (7/10 o mas mataas)
+MIN_ODDS = 1.25           # Iwasan ang sobrang babang odds
+MAX_LEGS = 3              # 2 to 3 legs parlay
+MIN_AVG_MINUTES = 24.0    # Minimum avg minutes sa last 10 games
+MIN_LAST3_MINUTES = 22.0  # Minimum avg minutes sa last 3 games
 # =================================================
 
 def send_telegram_message(text):
@@ -142,6 +143,11 @@ def run_nba_parlay_bot():
                 player_name = outcome["description"]
                 line = outcome["point"]
                 decimal_odds = outcome["price"]
+
+                # Iwasan ang sobrang babang odds
+                if decimal_odds < MIN_ODDS:
+                    continue
+
                 implied_prob = 1 / decimal_odds
 
                 cache_key = f"{player_name}_{stat_col}_{line}"
@@ -154,9 +160,9 @@ def run_nba_parlay_bot():
                 if not stat_info:
                     continue
 
-                edge = stat_info["hit_rate"] - implied_prob
-
-                if edge >= MIN_EDGE:
+                # Focus sa mataas na winning chance (Hit Rate >= 70%)
+                if stat_info["hit_rate"] >= MIN_HIT_RATE:
+                    edge = stat_info["hit_rate"] - implied_prob
                     all_picks.append({
                         "Matchup": matchup,
                         "Player": player_name,
@@ -164,33 +170,36 @@ def run_nba_parlay_bot():
                         "Odds": decimal_odds,
                         "Min": f"{stat_info['min_avg']}m (L3: {stat_info['min_last3']}m)",
                         "Avg": stat_info["avg"],
+                        "HitRateNum": stat_info["hit_rate"],
                         "Hit": f"{stat_info['hit_rate']*100:.0f}% ({stat_info['record']})",
                         "Edge": round(edge * 100, 1)
                     })
 
     if not all_picks:
         send_telegram_message(
-            f"🏀 *NBA Daily Parlay Bot*\nNa-scan ang {len(games_to_process)} laro ngayon pero walang nakitang +EV picks.\n_(API Credits Left: {remaining_quota})_"
+            f"🏀 *NBA Daily Parlay Bot*\nNa-scan ang {len(games_to_process)} laro ngayon pero walang nakitang player props na may {int(MIN_HIT_RATE*100)}%+ hit rate.\n_(API Credits Left: {remaining_quota})_"
         )
         return
 
-    df = pd.DataFrame(all_picks).sort_values(by="Edge", ascending=False)
+    # I-sort mula sa pinakamataas na Winning Chance (Hit Rate), tapos Edge
+    df = pd.DataFrame(all_picks).sort_values(by=["HitRateNum", "Edge"], ascending=[False, False])
     parlay_legs = df.drop_duplicates(subset=["Player"]).head(MAX_LEGS)
 
     total_odds = 1.0
     lines = [
-        f"🏀 *TODAY'S NBA +EV PARLAY SLIP*",
+        f"🏀 *TODAY'S HIGH WIN-RATE NBA PARLAY*",
         f"📅 _Scanned {len(games_to_process)} of {len(todays_events)} games today_",
         "━━━━━━━━━━━━━━━━━━━━"
     ]
 
     for idx, row in enumerate(parlay_legs.itertuples(), start=1):
         total_odds *= row.Odds
+        edge_label = f"+{row.Edge}%" if row.Edge >= 0 else f"{row.Edge}%"
         lines.append(
             f"*{idx}. {row.Player}* ({row.Matchup})\n"
             f"   🎯 Pick: `{row.Prop}` (@ *{row.Odds}*)\n"
-            f"   📊 Hit Rate: {row.Hit} | L10 Avg: {row.Avg}\n"
-            f"   ⏱ Mins: {row.Min} | Edge: *+{row.Edge}%*"
+            f"   📊 Win Chance: *{row.Hit}* | L10 Avg: {row.Avg}\n"
+            f"   ⏱ Mins: {row.Min} | Edge: `{edge_label}`"
         )
 
     lines.extend([
@@ -204,3 +213,4 @@ def run_nba_parlay_bot():
 
 if __name__ == "__main__":
     run_nba_parlay_bot()
+    
