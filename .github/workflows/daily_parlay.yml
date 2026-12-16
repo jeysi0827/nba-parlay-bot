@@ -1,29 +1,350 @@
-name: Daily NBA Parlay Generator
+import html
+import os
+import time
+from datetime import datetime, timezone
+import requests
+import pandas as pd
+from nba_api.stats.static import players
+from nba_api.stats.endpoints import playergamelog
 
-on:
-  schedule:
-    # 22:00 UTC = 6:00 AM Philippine Time (PHT) araw-araw
-    - cron: '0 22 * * *'
-  workflow_dispatch:
+# ================= CONFIGURATION =================
+ODDS_API_KEY = os.environ.get("ODDS_API_KEY")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-jobs:
-  run-bot:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+REGIONS = "us"
+SEASON = "2026-27"
+TARGET_WIN_CHANCE = 60.0   # 60%+ = BET Verdict
+MAX_LEGS = 4               # Top 4 mixed-sport picks sa parlay
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+# NBA Player Props Settings (6 credits/day para sa 2 games)
+NBA_MAX_GAMES = 2
+MIN_NBA_ODDS = 1.25
+MIN_AVG_MINUTES = 22.0
+MIN_SAMPLE_GAMES = 7       # Minimum 7 games played para reliable ang stats
 
-      - name: Install dependencies
-        run: pip install requests pandas nba_api
+# Ibang Sports sa BC.Game (1 credit lang bawat sport para sa lahat ng laro)
+OTHER_SPORTS = [
+    ("basketball_nba", "NBA (Moneyline)"),
+    ("icehockey_nhl", "NHL"),
+    ("soccer_epl", "EPL Soccer"),
+    ("mma_mixed_martial_arts", "UFC / MMA"),
+    ("americanfootball_nfl", "NFL"),
+]
+# Odds range para sa 60%–83% implied win chance (safe favorites)
+MIN_FAV_ODDS = 1.20
+MAX_FAV_ODDS = 1.67
+# =================================================
 
-      - name: Run NBA Parlay Bot
-        env:
-          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python nba_parlay_telegram.py
+def send_telegram_message(text, is_html=True):
+    """Safe Telegram sender na may fallback sa plain text kung magka-error ang formatting."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Missing Telegram credentials.")
+        return
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+    }
+    if is_html:
+        payload["parse_mode"] = "HTML"
+
+    try:
+        res = requests.post(url, json=payload, timeout=10)
+        if res.status_code != 200 and is_html:
+            # Fallback sa plain text kung may formatting issue
+            requests.post(url, json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": text.replace("<b>", "").replace("</b>", "")
+                            .replace("<i>", "").replace("</i>", "")
+                            .replace("<code>", "").replace("</code>", "")
+            }, timeout=10)
+    except Exception as e:
+        print(f"Telegram Error: {e}")
+
+def esc(val):
+    """Escapes special characters para hindi mag-crash ang Telegram HTML parser."""
+    return html.escape(str(val))
+
+def parse_minutes(min_val):
+    if pd.isna(min_val):
+        return 0.0
+    if isinstance(min_val, (int, float)):
+        return float(min_val)
+    if ":" in str(min_val):
+        mins, secs = str(min_val).split(":")
+        return float(mins) + (float(secs) / 60.0)
+    try:
+        return float(min_val)
+    except Exception:
+        return 0.0
+
+def get_nba_player_score(player_name, stat_col, line, last_n=10):
+    matched = players.find_players_by_full_name(player_name)
+    if not matched:
+        return None
+    player_id = matched[0]["id"]
+
+    try:
+        time.sleep(0.6)
+        log = playergamelog.PlayerGameLog(
+            player_id=player_id,
+            season=SEASON,
+            season_type_all_star="Regular Season"
+        )
+        frames = log.get_data_frames()
+        if not frames or frames[0].empty:
+            return None
+
+        df = frames[0].head(last_n).copy()
+        if len(df) < MIN_SAMPLE_GAMES:
+            return None
+
+        df["MIN_FLOAT"] = df["MIN"].apply(parse_minutes)
+        avg_min_10 = df["MIN_FLOAT"].mean()
+        avg_min_3 = df["MIN_FLOAT"].head(3).mean()
+
+        if avg_min_10 < MIN_AVG_MINUTES:
+            return None
+
+        last_game_dt = pd.to_datetime(str(df.iloc[0]["GAME_DATE"]))
+        days_rest = max(0, (datetime.now() - last_game_dt).days)
+
+        avg_l10 = df[stat_col].mean()
+        hits_l10 = len(df[df[stat_col] > line])
+        hit_rate_l10 = hits_l10 / len(df)
+
+        df_l5 = df.head(5)
+        hits_l5 = len(df_l5[df_l5[stat_col] > line])
+        hit_rate_l5 = hits_l5 / len(df_l5)
+
+        margin_ratio = avg_l10 / line if line > 0 else 1.0
+        buffer_score = min(1.0, max(0.0, (margin_ratio - 0.85) / 0.30))
+
+        win_chance = (
+            (hit_rate_l10 * 50.0) +
+            (hit_rate_l5 * 35.0) +
+            (buffer_score * 15.0)
+        )
+        if days_rest <= 1:
+            win_chance -= 5.0
+        if avg_min_3 < (avg_min_10 * 0.75):
+            win_chance -= 5.0
+
+        return {
+            "win_chance": round(max(10.0, min(95.0, win_chance)), 1),
+            "details": f"L10: {hits_l10}/{len(df)} | L5: {hits_l5}/{len(df_l5)} | Avg: {round(avg_l10, 1)} | Rest: {days_rest}d"
+        }
+    except Exception:
+        return None
+
+def scan_nba_player_props(remaining_quota):
+    picks = []
+    try:
+        events_url = "https://api.the-odds-api.com/v4/sports/basketball_nba/events"
+        res = requests.get(events_url, params={"apiKey": ODDS_API_KEY}, timeout=10)
+        if res.status_code != 200:
+            return picks, remaining_quota
+
+        all_events = res.json()
+        now_utc = datetime.now(timezone.utc)
+        todays_events = [
+            ev for ev in all_events
+            if "commence_time" in ev and 0 <= (
+                datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00")) - now_utc
+            ).total_seconds() / 3600 <= 24
+        ]
+
+        market_to_stat = {
+            "player_points": "PTS",
+            "player_rebounds": "REB",
+            "player_assists": "AST"
+        }
+        stats_cache = {}
+
+        for game in todays_events[:NBA_MAX_GAMES]:
+            event_id = game.get("id")
+            if not event_id:
+                continue
+            matchup = f"{game.get('away_team', 'Away')} @ {game.get('home_team', 'Home')}"
+
+            props_url = f"https://api.the-odds-api.com/v4/sports/basketball_nba/events/{event_id}/odds"
+            p_res = requests.get(props_url, params={
+                "apiKey": ODDS_API_KEY,
+                "regions": REGIONS,
+                "markets": "player_points,player_rebounds,player_assists",
+                "oddsFormat": "decimal"
+            }, timeout=10)
+            remaining_quota = p_res.headers.get("x-requests-remaining", remaining_quota)
+            if p_res.status_code != 200:
+                continue
+
+            bookmakers = p_res.json().get("bookmakers", [])
+            if not bookmakers:
+                continue
+
+            # Best Odds Finder: hanapin ang pinakamataas na price sa lahat ng bookmakers
+            best_props = {}
+            for bm in bookmakers:
+                markets = bm.get("markets", [])
+                if not markets:
+                    continue
+                for market in markets:
+                    stat_col = market_to_stat.get(market.get("key"))
+                    if not stat_col:
+                        continue
+                    for outcome in market.get("outcomes", []):
+                        if outcome.get("name") != "Over":
+                            continue
+                        player_name = outcome.get("description", "")
+                        line = outcome.get("point")
+                        price = outcome.get("price", 0.0)
+                        if not player_name or line is None or price < MIN_NBA_ODDS:
+                            continue
+
+                        prop_key = (player_name, stat_col, line)
+                        if prop_key not in best_props or price > best_props[prop_key]:
+                            best_props[prop_key] = price
+
+            for (player_name, stat_col, line), price in best_props.items():
+                cache_key = f"{player_name}_{stat_col}_{line}"
+                if cache_key not in stats_cache:
+                    stats_cache[cache_key] = get_nba_player_score(player_name, stat_col, line)
+
+                info = stats_cache[cache_key]
+                if info:
+                    picks.append({
+                        "Sport": "NBA Prop",
+                        "Matchup": matchup,
+                        "Selection": f"{player_name} — Over {line} {stat_col}",
+                        "Odds": price,
+                        "WinChance": info["win_chance"],
+                        "Details": info["details"]
+                    })
+    except Exception as e:
+        print(f"NBA Props Error: {e}")
+    return picks, remaining_quota
+
+def scan_other_sports_moneyline(remaining_quota):
+    picks = []
+    now_utc = datetime.now(timezone.utc)
+
+    for sport_key, sport_label in OTHER_SPORTS:
+        try:
+            url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds"
+            res = requests.get(url, params={
+                "apiKey": ODDS_API_KEY,
+                "regions": REGIONS,
+                "markets": "h2h",
+                "oddsFormat": "decimal"
+            }, timeout=10)
+            if res.status_code != 200:
+                continue
+
+            remaining_quota = res.headers.get("x-requests-remaining", remaining_quota)
+            games = res.json()
+
+            for game in games:
+                if "commence_time" not in game:
+                    continue
+                commence = datetime.fromisoformat(game["commence_time"].replace("Z", "+00:00"))
+                hours_until = (commence - now_utc).total_seconds() / 3600
+                if not (0 <= hours_until <= 36):
+                    continue
+
+                bookmakers = game.get("bookmakers", [])
+                if not bookmakers:
+                    continue
+
+                matchup = f"{game.get('away_team', 'Away')} @ {game.get('home_team', 'Home')}"
+
+                # Best Odds Finder: kunin ang pinakamataas na Moneyline odds per team
+                best_team_odds = {}
+                for bm in bookmakers:
+                    markets = bm.get("markets", [])
+                    if not markets:
+                        continue
+                    outcomes = markets[0].get("outcomes", [])
+                    for outcome in outcomes:
+                        team_name = outcome.get("name", "")
+                        price = outcome.get("price", 0.0)
+                        if not team_name or team_name == "Draw":
+                            continue
+                        if team_name not in best_team_odds or price > best_team_odds[team_name]:
+                            best_team_odds[team_name] = price
+
+                for team_name, price in best_team_odds.items():
+                    if MIN_FAV_ODDS <= price <= MAX_FAV_ODDS:
+                        implied_prob = round((1.0 / price) * 100.0, 1)
+                        picks.append({
+                            "Sport": sport_label,
+                            "Matchup": matchup,
+                            "Selection": f"{team_name} (Win / Moneyline)",
+                            "Odds": price,
+                            "WinChance": implied_prob,
+                            "Details": "Best Available Market Odds"
+                        })
+        except Exception as e:
+            print(f"Sport {sport_key} Error: {e}")
+            continue
+
+    return picks, remaining_quota
+
+def run_multi_sport_bot():
+    if not ODDS_API_KEY:
+        send_telegram_message("⚠️ <b>Config Error:</b> Walang ODDS_API_KEY sa GitHub Secrets.")
+        return
+
+    try:
+        remaining_quota = "N/A"
+        nba_picks, remaining_quota = scan_nba_player_props(remaining_quota)
+        other_picks, remaining_quota = scan_other_sports_moneyline(remaining_quota)
+
+        all_picks = nba_picks + other_picks
+
+        if not all_picks:
+            send_telegram_message(
+                f"🎯 <b>BC.Game Multi-Sport Parlay Bot</b>\n"
+                f"Walang nahanap na eligible games sa susunod na 24–36 oras.\n"
+                f"<i>(API Credits Left: {esc(remaining_quota)})</i>"
+            )
+            return
+
+        df = pd.DataFrame(all_picks).sort_values(by=["WinChance", "Odds"], ascending=[False, False])
+        parlay_legs = df.drop_duplicates(subset=["Matchup"]).head(MAX_LEGS)
+
+        total_odds = 1.0
+        combined_chance = 1.0
+        lines = [
+            "🔥 <b>TODAY'S MULTI-SPORT PARLAY SLIP</b>",
+            "🌐 <i>Compatible with BC.Game Sportsbook</i>",
+            "━━━━━━━━━━━━━━━━━━━━"
+        ]
+
+        for idx, row in enumerate(parlay_legs.itertuples(), start=1):
+            total_odds *= row.Odds
+            combined_chance *= (row.WinChance / 100.0)
+            badge = "✅ BET" if row.WinChance >= TARGET_WIN_CHANCE else "⚠️ SKIP"
+            lines.append(
+                f"<b>{idx}. [{esc(row.Sport)}]</b> {esc(row.Matchup)}\n"
+                f"   🎯 Pick: <code>{esc(row.Selection)}</code> (@ <b>{row.Odds}</b>)\n"
+                f"   📊 Win Chance: <b>{row.WinChance}%</b> — {badge}\n"
+                f"   ℹ️ <i>{esc(row.Details)}</i>"
+            )
+
+        lines.extend([
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"🎯 <b>Combined Win Prob:</b> <code>{combined_chance*100:.1f}%</code>",
+            f"🔥 <b>Combined Odds:</b> <code>{total_odds:.2f}x</code> | <b>P100 Payout:</b> <code>P{100 * total_odds:.2f}</code>",
+            f"📡 <i>Free API Credits Left: {esc(remaining_quota)}</i>"
+        ])
+
+        send_telegram_message("\n".join(lines))
+
+    except Exception as e:
+        send_telegram_message(f"⚠️ <b>Bot Error:</b> <code>{esc(e)}</code>")
+
+if __name__ == "__main__":
+    run_multi_sport_bot()
+    
